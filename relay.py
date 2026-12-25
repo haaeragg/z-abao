@@ -7,7 +7,6 @@ import logging
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-# Render ortam değişkeninden PORT'u al, yoksa 10000 kullan
 PORT = int(os.environ.get("PORT", 10000))
 HOST = "0.0.0.0"
 
@@ -18,7 +17,6 @@ logging.basicConfig(
 
 odalar = {}
 
-# Host yeniden bağlandığında eski viewer'ı korumak için bekleme süresi (saniye)
 HOST_RECONNECT_GRACE = 15
 
 
@@ -54,6 +52,8 @@ def host_listesi_hazirla(oda_adi):
             "status": host["status"],
             "screen": host["screen"],
             "busy": host["viewer"] is not None,
+            "miner": host.get("miner", False),
+            "miner_sure": host.get("miner_sure", 0),
         }
         for host_id, host in oda["hosts"].items()
     ]
@@ -93,7 +93,6 @@ async def hosta_baglan(viewer_ws, oda_adi, host_id):
         await mesaj_gonder(viewer_ws, {"type": "host_busy", "host_id": host_id, "message": "Bilgisayara başka biri bağlı."})
         return None
 
-    # Viewer başka bir host'a bağlıysa onu bırak
     for hid, h in list(oda["hosts"].items()):
         if hid != host_id and h["viewer"] is viewer_ws:
             h["viewer"] = None
@@ -137,17 +136,15 @@ async def host_handler(ws, oda_adi, bilgi):
         "status": "active",
         "screen": None,
         "viewer": eski_viewer,
+        "miner": False,
+        "miner_sure": 0,
     }
     oda["hosts"][host_id] = host
     logging.info("[HOST] Bağlandı | Oda=%s | ID=%s | Ad=%s", oda_adi, host_id, host["name"])
 
     await mesaj_gonder(ws, {"type": "registered", "host_id": host_id, "room": oda_adi})
 
-    # Eski viewer'ı koru: eğer varsa ve hala bağlıysa, peer_left GÖNDERME.
-    # Yeni host aynı host_id ile bağlandı, viewer bağlantısı devam etmeli.
     if eski_viewer is not None:
-        # Viewer'a peer_left göndermek yerine, yeni host'a viewer_joined gönder
-        # ve viewer'a connecting mesajı gönder.
         await mesaj_gonder(ws, {"type": "viewer_joined"})
         await mesaj_gonder(eski_viewer, {"type": "connecting", "host_id": host_id, "name": host["name"]})
         host["viewer"] = eski_viewer
@@ -174,6 +171,8 @@ async def host_handler(ws, oda_adi, bilgi):
                         host["idle_seconds"] = int(veri.get("idle_seconds") or 0)
                         host["status"] = durum_hesapla(host["idle_seconds"])
                         host["screen"] = veri.get("screen")
+                        host["miner"] = bool(veri.get("miner", False))
+                        host["miner_sure"] = int(veri.get("miner_sure") or 0)
                         await host_listesi_gonder(oda_adi)
                         continue
 
@@ -198,10 +197,6 @@ async def host_handler(ws, oda_adi, bilgi):
             oda["hosts"].pop(host_id, None)
             viewer = host.get("viewer")
             if viewer is not None:
-                # Host ayrıldı, viewer'a peer_left gönder.
-                # Viewer bu mesajı alınca 1 saniye sonra connect_host gönderecek.
-                # Ancak host yeniden bağlanana kadar bu connect_host başarısız olabilir.
-                # Bu yüzden viewer'a bir "reconnect" mesajı gönderiyoruz.
                 await mesaj_gonder(viewer, {"type": "peer_left"})
                 await mesaj_gonder(viewer, {"type": "host_disconnected", "host_id": host_id})
             await host_listesi_gonder(oda_adi)
@@ -238,8 +233,6 @@ async def viewer_handler(ws, oda_adi):
                             hedef_host_id = yeni_hedef
                             bekleyen_host_id = None
                         else:
-                            # Host henüz bağlanmadı (güncelleme sırasında olabilir).
-                            # Bekleyen listesine ekle, host bağlanınca otomatik bağlan.
                             bekleyen_host_id = yeni_id
                             await mesaj_gonder(ws, {
                                 "type": "connecting",
